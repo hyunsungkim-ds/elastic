@@ -32,7 +32,6 @@ SPADL_TYPES = [
     "goalkick",
     "shot_block",  # new, pass-like
     "ball_recovery",  # new, incoming
-    "keeper_sweeper",  # new, incoming
     "dispossessed",  # new, minor
     "control",  # new, incoming
     "out",  # new, virtual OOP marker
@@ -43,7 +42,7 @@ SPADL_BODYPARTS = ["foot", "head", "other", "head/other", "foot_left", "foot_rig
 PASS_LIKE_OPEN = ["pass", "cross", "clearance", "shot", "shot_block", "keeper_punch", "bad_touch"]
 SET_PIECE_OOP = ["throw_in", "goalkick", "corner_short", "corner_crossed"]
 SET_PIECE = SET_PIECE_OOP + ["freekick_short", "freekick_crossed", "shot_freekick", "shot_penalty"]
-INCOMING_GK = ["keeper_save", "keeper_claim", "keeper_pick_up", "keeper_sweeper"]
+INCOMING_GK = ["keeper_save", "keeper_claim", "keeper_pick_up"]
 INCOMING = INCOMING_GK + ["interception", "ball_recovery"]
 MINOR = ["tackle", "dispossessed", "take_on", "second_take_on", "foul"]
 EVENT_END = ["control", "out", "goal"]

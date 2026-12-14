@@ -34,11 +34,7 @@ class StatsPerformData(MatchData):
             "aerial": bool,
             "expected_goal": float,
         }
-        self.events = self.events[event_dtypes.keys()].astype(event_dtypes)
-
-        # Filter out failed tackles
-        failed_tackle_mask = (self.events["spadl_type"] == "tackle") & ~self.events["success"]
-        self.events = self.events[~failed_tackle_mask].copy().reset_index(drop=True)
+        self.events = self.events[event_dtypes.keys()].astype(event_dtypes).reset_index(drop=True)
 
         self.tracking = self.tracking.copy().sort_values(["period_id", "timestamp"], ignore_index=True)
         self.tracking["timestamp"] = self.tracking["timestamp"].round(2)
@@ -128,7 +124,8 @@ class StatsPerformData(MatchData):
         return self.events[input_cols].rename(columns={"object_id": "player_id"}).copy()
 
 
-def find_spadl_event_types(events: pd.DataFrame, sort=True) -> pd.DataFrame:
+def find_spadl_event_types(events: pd.DataFrame, sort: bool = True) -> pd.DataFrame:
+    """Map Stats Perform action types to SPADL types (rules in soccertagger docs/spadl_conversion.md)."""
     if sort:
         events.sort_values(["stats_perform_match_id", "utc_timestamp"], ignore_index=True, inplace=True)
 
@@ -137,13 +134,14 @@ def find_spadl_event_types(events: pd.DataFrame, sort=True) -> pd.DataFrame:
     events["offside"] = False
     events[["cross", "penalty"]] = events[["cross", "penalty"]].astype(bool)
 
-    # Pass-like: pass, cross
-    events.loc[(events["action_type"].str.contains("pass")) & events["cross"], "spadl_type"] = "cross"
-    events.loc[(events["action_type"].str.contains("pass")) & ~events["cross"], "spadl_type"] = "pass"
-    events.loc[events["action_type"].str.contains("_pass"), "success"] = False
-    events.loc[events["action_type"] == "offside_pass", "offside"] = True
+    # Pass-like: pass, cross (blocked_pass is the blocker's row, typed as interception below)
+    is_pass = events["action_type"].isin(["pass", "offside_pass"])
+    events.loc[is_pass & events["cross"], "spadl_type"] = "cross"
+    events.loc[is_pass & ~events["cross"], "spadl_type"] = "pass"
+    events.loc[events["action_type"] == "offside_pass", ["success", "offside"]] = [False, True]
 
     # Foul and set-piece: foul, freekick_{crossed|short}, corner_{crossed|short}, goalkick
+    # A foul is a pair of rows, the fouler's (outcome False) and the fouled player's (outcome True); ELASTIC uses both
     is_foul = (events["action_type"] == "free_kick") & (events["free_kick_type"].isna() | events["penalty"])
     events.loc[is_foul, "spadl_type"] = "foul"
 
@@ -159,39 +157,23 @@ def find_spadl_event_types(events: pd.DataFrame, sort=True) -> pd.DataFrame:
     events.loc[(events["action_type"] == "goal_attempt") & ~events["penalty"], "spadl_type"] = "shot"
     events.loc[(events["action_type"] == "goal_attempt") & events["penalty"], "spadl_type"] = "shot_penalty"
     events.loc[is_freekick & events["expected_goal"].notna(), "spadl_type"] = "shot_freekick"
-    events.loc[events["spadl_type"].isin(["shot", "shot_freekick", "shot_penalty"]), "success"] = False
+    is_shot = events["spadl_type"].isin(["shot", "shot_freekick", "shot_penalty"])
+    is_goal = is_shot & events["goal"].eq(True)
+    events.loc[is_shot, "success"] = is_goal[is_shot]
 
-    is_inside_center: pd.Series = (
-        (events["start_x"] >= config.PITCH_X / 2 - 3)
-        & (events["start_x"] <= config.PITCH_X / 2 + 3)
-        & (events["start_y"] >= config.PITCH_Y / 2 - 3)
-        & (events["start_y"] <= config.PITCH_Y / 2 + 3)
-    )
-    events.loc[
-        (events["spadl_type"].isin(["shot", "shot_freekick", "shot_penalty"]))
-        & (events["period_id"].shift(-1) == events["period_id"])
-        & (events["contestant_id"].shift(-1) != events["contestant_id"])
-        & (is_inside_center.shift(-1)),
-        "success",
-    ] = True
-    events.loc[
-        (events["spadl_type"].isin(["shot", "shot_freekick"]))
-        & (events["action_type"].shift(-1) == "attempted_tackle")
-        & (events["period_id"].shift(-2) == events["period_id"])
-        & (events["contestant_id"].shift(-2) != events["contestant_id"])
-        & (is_inside_center.shift(-2)),
-        "success",
-    ] = True
+    # An own goal is the conceding player's goal_attempt: it has no xG (all but one) or lies in the own penalty area
+    is_own_goal = is_goal & (events["expected_goal"].isna() | (events["start_x"] < 16.5))
+    events.loc[is_own_goal, ["spadl_type", "success"]] = ["bad_touch", False]
 
-    # Duel-like: aerial, tackle, bad_touch
+    # Duel-like: aerial (marks the winner's next touch), bad_touch (retyped from its context below)
+    # attempted_tackle stays untyped: the tackler was beaten without touching the ball
     is_aerial = (events["action_type"].shift(1) == "aerial") & (events["player_id"].shift(1) == events["player_id"])
     events["aerial"] = False
     events.loc[is_aerial, "aerial"] = True
-    events.loc[events["action_type"] == "attempted_tackle", "spadl_type"] = "tackle"
-    events.loc[events["action_type"] == "attempted_tackle", "success"] = False
     events.loc[events["action_type"] == "ball_touch", "spadl_type"] = "bad_touch"
 
-    # Keeper actions: keeper_{save|claim|punch|pick_up|sweeper}
+    # Keeper actions: keeper_{save|claim|punch|pick_up}
+    # keeper_sweeper stays untyped: the keeper's next action (482 of 524) records the touch
     is_save = events["action_type"] == "save"
     events.loc[is_save & (events["advanced_position"] == "goal_keeper"), "spadl_type"] = "keeper_save"
     events.loc[is_save & (events["advanced_position"] != "goal_keeper"), "spadl_type"] = "shot_block"
@@ -200,11 +182,8 @@ def find_spadl_event_types(events: pd.DataFrame, sort=True) -> pd.DataFrame:
     events.loc[events["action_type"] == "punch", "spadl_type"] = "keeper_punch"
     events.loc[events["action_type"] == "keeper_pick-up", "spadl_type"] = "keeper_pick_up"
 
-    is_ks = events["action_type"] == "keeper_sweeper"
-    events.loc[is_ks & (events["advanced_position"].shift(-1) == "goal_keeper"), "spadl_type"] = "keeper_sweeper"
-    events.loc[is_ks & (events["advanced_position"].shift(-1) != "goal_keeper"), "spadl_type"] = "clearance"
-
-    # Types to maintain their names
+    # Types to maintain their names (a blocked_pass is the blocker's interception)
+    events.loc[events["action_type"] == "blocked_pass", "spadl_type"] = "interception"
     types_as_is = [
         "throw_in",
         "take_on",
@@ -219,4 +198,72 @@ def find_spadl_event_types(events: pd.DataFrame, sort=True) -> pd.DataFrame:
     events_as_is = events[events["action_type"].isin(types_as_is)]
     events.loc[events_as_is.index, "spadl_type"] = events_as_is["action_type"]
 
+    return _type_ball_touches(events)
+
+
+def _type_ball_touches(events: pd.DataFrame) -> pd.DataFrame:
+    """Retype ball_touch rows by whose ball was touched and who touched it next, as the other providers' duel rows."""
+    is_touch = events["spadl_type"].notna() & (events["spadl_type"] != "foul") & events["player_id"].notna()
+    touches = events[is_touch]
+    grouped = touches.groupby(["stats_perform_match_id", "period_id"])
+    team = touches["contestant_id"]
+    prev_team = grouped["contestant_id"].shift(1)
+    next_team = grouped["contestant_id"].shift(-1)
+    next_restart = grouped["spadl_type"].shift(-1).isin(config.SET_PIECE)
+
+    opponent_ball = prev_team.notna() & (prev_team != team)
+    kept = grouped["player_id"].shift(-1) == touches["player_id"]
+    passed = (prev_team == team) & (next_team == team) & ~next_restart
+    conditions = [opponent_ball, kept, passed]
+    spadl_types = np.select(conditions, ["interception", "control", "pass"], "bad_touch")
+    success = np.select(conditions, [next_team == team, True, True], False)
+
+    is_ball_touch = (touches["action_type"] == "ball_touch").to_numpy()
+    events.loc[touches.index[is_ball_touch], "spadl_type"] = spadl_types[is_ball_touch]
+    events.loc[touches.index[is_ball_touch], "success"] = success[is_ball_touch]
     return events
+
+
+def add_estimated_foulers(events: pd.DataFrame, tracking: pd.DataFrame) -> pd.DataFrame:
+    """After synchronization, add a fouler's row to each foul without one: the opponent closest to the fouled player."""
+    events = events.reset_index(drop=True)
+    is_foul = events["spadl_type"] == "foul"
+    is_fouled = is_foul & events["success"].eq(True)
+    foul_ids = (is_foul != is_foul.shift()).cumsum()  # consecutive foul rows are one foul, as in ELASTIC_NW
+    has_fouler = (is_foul & ~is_fouled).groupby(foul_ids).transform("any")
+    targets = events[is_fouled & ~has_fouler]
+    if targets.empty:
+        return events
+
+    # A foul that ELASTIC could not synchronize is placed at the in-play frame nearest to its annotated time
+    foul_frames = targets["frame_id"].copy()
+    frames = tracking[["frame_id", "period_id", "utc_timestamp"]].drop_duplicates("frame_id")
+    for i in targets.index[targets["frame_id"].isna()]:
+        period_frames = frames[frames["period_id"] == targets.at[i, "period_id"]]
+        gaps = (period_frames["utc_timestamp"] - targets.at[i, "utc_timestamp"]).abs()
+        foul_frames[i] = period_frames.at[gaps.idxmin(), "frame_id"]
+
+    players = tracking.loc[~tracking["ball"] & tracking["frame_id"].isin(foul_frames)]
+    players = players.set_index(["frame_id", "player_id"])[["x", "y"]]
+
+    fouler_rows = []
+    for i, row in targets.iterrows():
+        frame_players = players.loc[int(foul_frames[i])]
+        if row["player_id"] not in frame_players.index:
+            continue
+        opponents = frame_players[frame_players.index.str[:4] != row["player_id"][:4]]
+        dists = np.linalg.norm(opponents.values - frame_players.loc[row["player_id"]].values, axis=1)
+        fouler_row = row.copy()
+        fouler_row["player_id"] = opponents.index[np.argmin(dists)]
+        fouler_row["success"] = False
+        fouler_rows.append(fouler_row.rename(i + 0.5))
+
+    if not fouler_rows:
+        return events
+    return pd.concat([events, pd.DataFrame(fouler_rows)]).sort_index().reset_index(drop=True)
+
+
+def drop_fouled_events(events: pd.DataFrame) -> pd.DataFrame:
+    """Keep only the fouler's row of each foul pair, after synchronization has used both rows."""
+    is_fouled = (events["spadl_type"] == "foul") & events["success"].eq(True)
+    return events[~is_fouled].reset_index(drop=True)
