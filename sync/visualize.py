@@ -77,6 +77,7 @@ def plot_features(
     syncer: ELASTIC_NW,
     start_frame: int,
     end_frame: int,
+    show_ball_accel: bool = True,
     highlight: bool = True,
     ax: plt.Axes = None,
     save_path: str = None,
@@ -89,7 +90,9 @@ def plot_features(
         Synchronizer after ``run()``; its candidate frames are drawn as black dashed lines.
     start_frame, end_frame:
         Inclusive frame range to visualise.
-    highlight_selected:
+    show_ball_accel:
+        Draw ball_accel scaled by ``1 / BA_SCALE`` with its own y-axis on the right.
+    highlight:
         Mark the candidate frames selected by the alignment with a red solid line and a
         P/C/M label. When ``False``, every candidate frame stays a plain dashed line.
     ax:
@@ -132,8 +135,10 @@ def plot_features(
         grp = merged[merged["player_id"] == pid].set_index("frame_id").sort_index()
         ax.plot(grp.index, grp["player_dist"], color=player_colors[pid], alpha=0.7, label=pid)
 
-    # ball_accel (scaled by 1/5 to match player_dist range)
-    # ax.plot(ball.index, ball["accel_v"] / 5, color="darkgray", label="ball_accel")
+    if show_ball_accel:
+        # ball_accel is divided by this factor to share the player_dist y-range in plot_features
+        BA_SCALE = 5
+        ax.plot(ball.index, ball["accel_v"] / BA_SCALE, color="darkgray", label="ball_accel")
 
     target_cands = syncer.cand_frames[
         (syncer.cand_frames["frame_id"].between(start_frame, end_frame))
@@ -172,11 +177,18 @@ def plot_features(
     ax.set_ylim(0, 25)
     ax.set_xlabel("Frame ID")
     ax.set_ylabel("Player-ball distance (m)")
+
+    if show_ball_accel:
+        accel_ax = ax.secondary_yaxis("right", functions=(lambda d: d * BA_SCALE, lambda a: a / BA_SCALE))
+        accel_ax.set_yticks(ax.get_yticks() * BA_SCALE)
+        accel_ax.set_ylabel("Ball acceleration (m/s$^2$)")
+
     ax.legend(loc="upper right", fontsize=12)
     ax.yaxis.grid(True)
     ax.xaxis.grid(False)
     if save_path is not None:
         ax.figure.savefig(save_path, bbox_inches="tight")
+
     return ax
 
 
