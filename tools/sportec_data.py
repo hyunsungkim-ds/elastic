@@ -5,14 +5,16 @@ from typing import Optional, Tuple
 
 import pandas as pd
 from kloppy import sportec
-from kloppy.domain import Dimension, MetricPitchDimensions, Orientation, TrackingDataset
+from kloppy.domain import Dimension, MetricPitchDimensions, Orientation
 
 from sync.config import PITCH_X, PITCH_Y
 from tools.match_data import MatchData
 
 META_DIR = "data/sportec/metadata"
 EVENT_DIR = "data/sportec/event"
-TRACKING_DIR = "data/sportec/tracking_parquet"
+TRACKING_DIR = "data/sportec/tracking"
+TRACKING_PARQUET_DIR = "data/sportec/tracking_parquet"  # cache of parsed TRACKING_DIR XML, built on first load
+FPS = 25
 
 POSITION_MAPPING = {
     None: None,
@@ -59,21 +61,20 @@ class SportecData(MatchData):
         self.events = self.load_event_data(self.event_path)
         self.events = self.align_event_orientations(self.lineup, self.events)
 
-        if "parquet" in TRACKING_DIR:
-            tracking_files = [f for f in os.listdir(TRACKING_DIR) if match_id in f and f.endswith(".parquet")]
-            self.tracking_path = f"{TRACKING_DIR}/{tracking_files[0]}"
-            self.tracking = pd.read_parquet(self.tracking_path)
-            self.fps = 25
+        self.fps = FPS
 
-        else:
-            tracking_files = [f for f in os.listdir(TRACKING_DIR) if "positions" in f and match_id in f]
-            self.tracking_path = f"{TRACKING_DIR}/{tracking_files[0]}"
-
-            # Since it often takes more than a minute to load tracking data, you can choose whether to delay loading
-            if load_tracking:
-                args = [self.tracking_path, self.meta_path, self.lineup]
-                self.tracking_ds, self.tracking = self.load_tracking_data(*args)
-                self.fps = self.tracking_ds.frame_rate
+        # Parsing a tracking XML with kloppy takes a minute or two, so the result is cached as parquet
+        if load_tracking:
+            parquet_path = f"{TRACKING_PARQUET_DIR}/{match_id}.parquet"
+            if os.path.exists(parquet_path):
+                self.tracking = pd.read_parquet(parquet_path)
+            else:
+                tracking_files = [f for f in os.listdir(TRACKING_DIR) if "positions" in f and match_id in f]
+                assert tracking_files
+                tracking_path = f"{TRACKING_DIR}/{tracking_files[0]}"
+                self.tracking = self.load_tracking_data(tracking_path, self.meta_path, self.lineup)
+                os.makedirs(TRACKING_PARQUET_DIR, exist_ok=True)
+                self.tracking.to_parquet(parquet_path)
 
     @staticmethod
     def load_lineup_data(meta_path: str) -> pd.DataFrame:
@@ -292,9 +293,7 @@ class SportecData(MatchData):
         return events
 
     @staticmethod
-    def load_tracking_data(
-        tracking_path: str, meta_path: str, lineup: pd.DataFrame
-    ) -> Tuple[TrackingDataset, pd.DataFrame]:
+    def load_tracking_data(tracking_path: str, meta_path: str, lineup: pd.DataFrame) -> pd.DataFrame:
         print("Loading the tracking data...")
         tracking_ds = sportec.load_tracking(
             raw_data=tracking_path,
@@ -315,6 +314,11 @@ class SportecData(MatchData):
         )
 
         tracking_df: pd.DataFrame = tracking_ds.to_df()
+
+        # Express the ball-owning team as home/away, consistent with object IDs
+        team_mapping = lineup[["team_id", "home_away"]].drop_duplicates().set_index("team_id")["home_away"]
+        tracking_df["ball_owning_team_id"] = tracking_df["ball_owning_team_id"].map(team_mapping)
+
         player_mapping = lineup.set_index("player_id")["object_id"].to_dict()
         column_mapping = {f"{k}_{t}": f"{v}_{t}" for k, v in player_mapping.items() for t in ["x", "y", "d", "s"]}
         tracking_df = tracking_df.rename(columns=column_mapping)
@@ -323,7 +327,7 @@ class SportecData(MatchData):
         tracking_df = tracking_df.dropna(subset=player_x_cols, how="all").copy()
         tracking_df["timestamp"] = tracking_df["timestamp"].dt.total_seconds()
 
-        return tracking_ds, tracking_df
+        return tracking_df
 
     @staticmethod
     def align_event_orientations(lineup: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
