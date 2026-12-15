@@ -143,6 +143,10 @@ class ELASTIC_NW:
         goal_events["player_id"] = np.where(is_home, "goal_right", "goal_left")
         goal_events["spadl_type"] = "goal"
         goal_events["success"] = True
+        if "offside" in events.columns:
+            goal_events["offside"] = False
+        if "expected_goal" in events.columns:
+            goal_events["expected_goal"] = np.nan
 
         events["order"] = events.index.astype(float)
         goal_events["order"] = goal_events.index.astype(float) + 0.5
@@ -172,6 +176,10 @@ class ELASTIC_NW:
         control_events = events.loc[target_mask].copy()
         control_events["spadl_type"] = "control"
         control_events["success"] = True
+        if "offside" in events.columns:
+            control_events["offside"] = False
+        if "expected_goal" in events.columns:
+            control_events["expected_goal"] = np.nan
 
         events = events.copy()
         events["order"] = events.index.astype(float)
@@ -1081,8 +1089,8 @@ class ELASTIC_NW:
             if len(new_idx) > 0:
                 new_rows = aligned.loc[new_idx].copy()
                 for col in events.columns:
-                    if col not in new_rows.columns:
-                        new_rows[col] = np.nan
+                    if col not in new_rows.columns:  # start_x, start_y, offside, expected_goal
+                        new_rows[col] = False if col == "offside" else np.nan
                 if "utc_timestamp" in events.columns:
                     new_rows["utc_timestamp"] = new_rows["frame_id"].map(self.frames["utc_timestamp"])
                 new_rows = new_rows.reindex(columns=events.columns)
